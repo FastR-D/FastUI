@@ -1,0 +1,2 @@
+patchedDependencies:
+  unconfig@7.5.0: patches/unconfig@7.5.0.patch

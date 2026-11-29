@@ -3,6 +3,7 @@ import { cp, mkdir, readFile, readdir, writeFile, rm } from 'node:fs/promises'
 import { spawn, spawnSync, execFileSync } from 'node:child_process'
 import { resolve, join } from 'node:path'
 import { createHash } from 'node:crypto'
+import { parse, stringify } from 'yaml'
 import { createServer, preview } from 'vite'
 import { chromium } from '@playwright/test'
 import { runWorkbenchScenarios } from '../tests/workbench.mjs'
@@ -25,7 +26,7 @@ await mkdir(work, { recursive: true })
 const packedDirectory = join(work, 'packed')
 await mkdir(packedDirectory)
 const run = (args, cwd) => {
-  const result = args[0] === 'pack' ? spawnSync('npm', args, { cwd, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 }) : spawnSync(process.execPath, [pnpm, ...(cwd === root ? [] : ['--ignore-workspace']), ...args], { cwd, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 })
+  const result = args[0] === 'pack' ? spawnSync('npm', args, { cwd, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 }) : spawnSync(process.execPath, [pnpm, ...args], { cwd, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 })
   if (args[0] !== 'pack') process.stdout.write(result.stdout ?? '')
   process.stderr.write(result.stderr ?? '')
   if (result.status !== 0) throw new Error(`package command ${args.join(' ')} failed in ${cwd}`)
@@ -69,16 +70,26 @@ const servers = []
 const devServers = []
 let browser
 const fixture = await releaseFixture(publicPackages.map(pkg => join(artifacts, pkg.file)))
-const install = directory => new Promise((resolve, reject) => {
-  const child = spawn(process.execPath, [pnpm, 'install', '--ignore-workspace', '--no-frozen-lockfile', '--store-dir', join(directory, '.pnpm-store')], {
-    cwd: directory, env: { ...process.env, ...fixture.environment, npm_config_manage_package_manager_versions: 'false', npm_config_verify_deps_before_run: 'false' }, stdio: ['ignore', 'pipe', 'pipe'],
+const install = async directory => {
+  const workspaceFile = join(directory, 'pnpm-workspace.yaml')
+  const source = await readFile(workspaceFile, 'utf8').catch(error => { if (error.code !== 'ENOENT') throw error; return '' })
+  const workspace = parse(source) || {}
+  // Each consumer is its own workspace so pnpm reads its migrated patch settings.
+  workspace.packages = []
+  workspace.allowBuilds = { ...workspace.allowBuilds, esbuild: true }
+  workspace.minimumReleaseAgeExclude = publicPackages.map(pkg => `${pkg.name}@${pkg.version}`)
+  await writeFile(workspaceFile, stringify(workspace))
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [pnpm, 'install', '--no-frozen-lockfile', '--store-dir', join(directory, '.pnpm-store')], {
+      cwd: directory, env: { ...process.env, ...fixture.environment, pnpm_config_pm_on_fail: 'ignore', pnpm_config_verify_deps_before_run: 'false' }, stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    let output = ''
+    child.stdout.on('data', data => { output += data; process.stdout.write(data) })
+    child.stderr.on('data', data => process.stderr.write(data))
+    child.on('error', reject)
+    child.on('exit', code => code === 0 ? resolve(output) : reject(new Error(`Clean install failed in ${directory}: ${code}`)))
   })
-  let output = ''
-  child.stdout.on('data', data => { output += data; process.stdout.write(data) })
-  child.stderr.on('data', data => process.stderr.write(data))
-  child.on('error', reject)
-  child.on('exit', code => code === 0 ? resolve(output) : reject(new Error(`Clean install failed in ${directory}: ${code}`)))
-})
+}
 try {
   const urls = {}
   for (const name of ['vue', 'react', 'html', 'react18']) {
@@ -144,4 +155,6 @@ try {
   await Promise.all(devServers.map(server => server.close()))
   await Promise.all(servers.map(server => new Promise((resolve, reject) => server.httpServer.close(error => error ? reject(error) : resolve()))))
   await fixture.close()
+  // Durable release evidence lives in artifacts; consumer installs are disposable.
+  await rm(work, { recursive: true, force: true })
 }

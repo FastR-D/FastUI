@@ -49,7 +49,7 @@ export async function releaseFixture(archives) {
   return {
     requests,
     get passthroughRequests() { return passthroughRequests },
-    environment: { npm_config_registry: registry },
+    environment: { pnpm_config_registry: registry },
     close: async () => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)) },
   }
 }
